@@ -1,0 +1,20 @@
+# 虚拟环境
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# 水印产物与参数文件（含业务信息，不要提交）
+*.bwm.json
+*_wm.png
+*_wm.jpg
+recovered_wm.png
+mask.png
+*_mask.png
+preview.png
+
+# 但 examples/ 下的示例文件要保留
+!examples/*.png
+
+# 操作系统
+.DS_Store

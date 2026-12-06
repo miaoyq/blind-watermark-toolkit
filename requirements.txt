@@ -1,0 +1,12 @@
+# 核心依赖（版本为实测通过的组合：Python 3.13 + 以下版本）
+blind-watermark==0.4.4
+numpy>=1.24
+opencv-python>=4.8
+PyWavelets>=1.4
+
+# 说明：
+# - 嵌入 / 提取 / 恢复 / 自测在 opencv-python 5.1.0 下全部实测通过。
+# - 唯一受影响的是 bwm_maskgen.py 的 --face 自动人脸检测：
+#   OpenCV 5.x 移除了 objdetect 模块（无 cv2.CascadeClassifier），
+#   此时需改用 --rect 手工指定，或用 --face-model 传 YuNet ONNX 模型。
+#   若需要 Haar 级联，可装 opencv-python<5。
