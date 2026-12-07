@@ -29,6 +29,8 @@ bwm_maskgen.py —— 生成保护掩码（人脸 / 文字区像素零改动）
 - 掩码图必须与原图同尺寸，bwm_embed.py 会校验。
 - 掩码会降低水印冗余（每个 bit 的载体块变少），保护区面积别超过 30%~40%，
   否则抗压缩能力明显下降。脚本会打印实际锁定比例并给出警告。
+- 掩码按 8x8 像素块生效：块内有任一保护像素，整块都跳过。所以 --rect 默认会
+  向外对齐到 8 的倍数（--snap 8），避免边缘半个块被白白多锁；--snap 0 可关闭。
 - 掩码图要和水印图、.bwm.json 一起保存 —— 提取时必须用同一张掩码，
   否则被保护的块会参与投票，结果必然出错（脚本会用 sha256 校验）。
 """
@@ -41,6 +43,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from bwm_common import build_block_mask
+
 
 def parse_rect(s: str) -> tuple[int, int, int, int]:
     parts = [int(v) for v in s.replace(" ", "").split(",")]
@@ -50,6 +54,17 @@ def parse_rect(s: str) -> tuple[int, int, int, int]:
     if w <= 0 or h <= 0:
         raise ValueError(f"--rect 的宽高必须为正：{s!r}")
     return x, y, w, h
+
+
+def snap_rect(x: int, y: int, w: int, h: int, snap: int) -> tuple[int, int, int, int]:
+    """把矩形向外对齐到 snap 的倍数（掩码按 8x8 块生效，不对齐会多锁边缘）。"""
+    if snap <= 1:
+        return x, y, w, h
+    x0 = (x // snap) * snap
+    y0 = (y // snap) * snap
+    x1 = -(-(x + w) // snap) * snap
+    y1 = -(-(y + h) // snap) * snap
+    return x0, y0, x1 - x0, y1 - y0
 
 
 def _detect_yunet(img_bgr: np.ndarray, pad: int, model_path: str) -> list[tuple[int, int, int, int]]:
@@ -126,6 +141,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="人脸框向外扩的像素数（默认 12，给检测误差留余量）")
     p.add_argument("--rect", action="append", default=[],
                    help="手工保护矩形 'x,y,w,h'，可重复指定（如文字区、证件号区）")
+    p.add_argument("--snap", type=int, default=8,
+                   help="把保护矩形向外对齐到该像素数的倍数（默认 8，与水印分块网格一致；"
+                        "0 表示不对齐）")
     p.add_argument("--preview", help="输出叠加预览图，便于确认框的位置")
     p.add_argument("--warn-ratio", type=float, default=0.35,
                    help="保护区面积占比超过该值时警告（默认 0.35）")
@@ -173,9 +191,18 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
-    for _, (x, y, bw, bh) in boxes:
-        x0, y0 = max(0, x), max(0, y)
-        x1, y1 = min(w, x + bw), min(h, y + bh)
+    if args.snap < 0:
+        print("[错误] --snap 不能为负", file=sys.stderr)
+        return 2
+
+    # 掩码按 8x8 块生效：块内有任一保护像素则整块跳过。把矩形向外对齐到块边界，
+    # 掩码图就与「实际被锁定的块」完全一致，不会出现半个块被涂黑的误导画面。
+    snapped: list[tuple[str, tuple[int, int, int, int], tuple[int, int, int, int]]] = []
+    for tag, (x, y, bw, bh) in boxes:
+        sx, sy, sw, sh = snap_rect(x, y, bw, bh, args.snap)
+        snapped.append((tag, (x, y, bw, bh), (sx, sy, sw, sh)))
+        x0, y0 = max(0, sx), max(0, sy)
+        x1, y1 = min(w, sx + sw), min(h, sy + sh)
         if x1 <= x0 or y1 <= y0:
             print(f"[警告] 矩形 ({x},{y},{bw},{bh}) 完全落在图片外，已忽略", file=sys.stderr)
             continue
@@ -183,19 +210,17 @@ def main() -> int:
 
     ratio = float((mask <= 128).mean())
     print(f"原图        : {args.src}  {w}x{h}")
-    for tag, (x, y, bw, bh) in boxes:
-        print(f"保护区      : {tag:<8} x={x} y={y} w={bw} h={bh}")
+    for tag, (x, y, bw, bh), (sx, sy, sw, sh) in snapped:
+        aligned = "" if (sx, sy, sw, sh) == (x, y, bw, bh) else \
+            f"  -> 对齐后 x={sx} y={sy} w={sw} h={sh}"
+        print(f"保护区      : {tag:<8} x={x} y={y} w={bw} h={bh}{aligned}")
     print(f"锁定面积    : {ratio * 100:.1f}%")
 
     # 掩码按 8x8 分块生效，任一像素被保护则整块跳过，所以实际锁定面积会更大
-    gh, gw = ((h + 1) // 2) // 4, ((w + 1) // 2) // 4
-    locked = 0
-    for bi in range(gh):
-        for bj in range(gw):
-            y0, x0 = bi * 8, bj * 8
-            if (mask[y0:min(y0 + 8, h), x0:min(x0 + 8, w)] <= 128).any():
-                locked += 1
-    print(f"锁定分块    : {locked}/{gh * gw}（{locked / max(gh * gw, 1) * 100:.1f}%）"
+    allow = build_block_mask(h, w, mask <= 128)
+    locked = int((~allow).sum())
+    total = int(allow.size)
+    print(f"锁定分块    : {locked}/{total}（{locked / max(total, 1) * 100:.1f}%）"
           f" —— 掩码按 8x8 块生效，实际锁定面积大于像素占比")
 
     if ratio > args.warn_ratio:
@@ -211,13 +236,15 @@ def main() -> int:
 
     if args.preview:
         vis = img.copy()
-        for _, (x, y, bw, bh) in boxes:
-            cv2.rectangle(vis, (x, y), (x + bw, y + bh), (0, 0, 255), 2)
+        for _, _, (sx, sy, sw, sh) in snapped:
+            cv2.rectangle(vis, (sx, sy), (sx + sw, sy + sh), (0, 0, 255), 2)
         overlay = vis.copy()
         overlay[mask <= 128] = (overlay[mask <= 128] * 0.45 +
                                 np.array([0, 0, 255]) * 0.55).astype(np.uint8)
-        cv2.imwrite(args.preview, overlay)
-        print(f"预览        : {args.preview}（红框=保护区）")
+        if not cv2.imwrite(args.preview, overlay):
+            print(f"[错误] 写不出预览图：{args.preview}", file=sys.stderr)
+            return 2
+        print(f"预览        : {args.preview}（红框=实际保护区，已按 {args.snap}px 对齐）")
 
     print("\n下一步：把掩码传给 bwm_embed.py 的 --protect-mask，"
           "并与水印图、.bwm.json 一起保存。")
